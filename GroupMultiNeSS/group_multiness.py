@@ -1,16 +1,14 @@
 import numpy as np
 from typing import List, Optional, Union
-from copy import deepcopy
 from collections import Counter
 from functools import partial
 from joblib import Parallel, delayed
 from warnings import warn
-from contextlib import ExitStack, closing
 
 from .multiness import BaseMultiNeSS, BaseMultiNeSSRefined, BaseMultiNeSSRefinedCV, BaseOracleMultiNeSS
 from .base import BaseRefitting
 from .utils import if_scalar_or_given_length_array, fill_diagonals, \
-    soft_thresholding_operator, hard_thresholding_operator, frobenius_error
+    soft_thresholding_operator, hard_thresholding_operator
 
 
 class BaseGroupMultiNeSS(BaseMultiNeSS):
@@ -32,8 +30,16 @@ class BaseGroupMultiNeSS(BaseMultiNeSS):
     def __init__(self, group_indices: List[int],
                  edge_distrib: str = "normal",
                  loops_allowed: bool = True):
-        """
-        Initialize BaseGroupMultiNeSS with group assignments.
+        """Initialize BaseGroupMultiNeSS without fitting parameter matrices.
+
+        Parameters
+        ----------
+        group_indices : list of int
+            Zero-based group assignment for each input layer; labels must span 0..K-1.
+        edge_distrib : str, optional
+            Edge distribution: 'normal', 'bernoulli', or 'poisson'.
+        loops_allowed : bool, optional
+            Whether diagonal entries contribute to fitting and expected adjacency.
         """
         super().__init__(edge_distrib=edge_distrib, loops_allowed=loops_allowed)
         self.group_indices = np.asarray(group_indices, dtype=int)
@@ -166,8 +172,24 @@ class BaseGroupMultiNeSSRefined(BaseGroupMultiNeSS, BaseMultiNeSSRefined):
                  sigmas: Optional[Union[float, List, np.ndarray]] = None,
                  loops_allowed: bool = True,
                  n_jobs: Optional[int] = None):
-        """
-        Initialize BaseGroupMultiNeSSRefined.
+        """Initialize BaseGroupMultiNeSSRefined without fitting parameter matrices.
+
+        Parameters
+        ----------
+        group_indices : list of int
+            Zero-based group assignment for each input layer; labels must span 0..K-1.
+        edge_distrib : str, optional
+            Edge distribution: 'normal', 'bernoulli', or 'poisson'.
+        max_rank : int or None, optional
+            Maximum fitted component rank; None uses floor(sqrt(n_nodes)).
+        init_rank : int or None, optional
+            Initialization rank; None leaves averages untruncated.
+        sigmas : float or array-like or None, optional
+            Positive Gaussian noise standard deviations, broadcastable over layers and edges.
+        loops_allowed : bool, optional
+            Whether diagonal entries contribute to fitting and expected adjacency.
+        n_jobs : int or None, optional
+            Number of joblib threads for independent group descents.
         """
         BaseMultiNeSSRefined.__init__(self, edge_distrib=edge_distrib, loops_allowed=loops_allowed,
                                       max_rank=max_rank, init_rank=init_rank, sigmas=sigmas)
@@ -218,15 +240,28 @@ class BaseGroupMultiNeSSRefined(BaseGroupMultiNeSS, BaseMultiNeSSRefined):
                          *np.eye(self.n_layers_, dtype=bool)])
 
     def _make_key_2_history_key_dict(self):
+        """Map optimization keys to shared and group history labels.
+        """
         self._key_2_history_key = {0: 'Shared component', **{group + 1: f'GroupOptimize({group + 1})'
                                            for group in self.unique_groups_}}
 
     def _make_key_2_param_indices_dict(self):
+        """Map each descent to its ordered matrix updates.
+        """
         self._key_2_param_indices = {0: [0], **{group + 1: self._get_group_dependent_matrix_indices(group)
                                               for group in self.unique_groups_}}
 
     def _optimized_params_init(self, As, key=0):
-        """Equation (13): truncate the group average before subtracting S."""
+        """Equation (13): truncate the group average before subtracting S.
+
+        Parameters
+        ----------
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+        """
         As = self._initialization_data(As)
         shared = hard_thresholding_operator(np.nansum(As, axis=0) / self.n_layers_,
                                            max_rank=self.init_rank)
@@ -242,32 +277,61 @@ class BaseGroupMultiNeSSRefined(BaseGroupMultiNeSS, BaseMultiNeSSRefined):
                 self._set_matrix(hard_thresholding_operator(residual, max_rank=self.init_rank),
                                  self.n_groups_ + layer + 1)
 
-    def _run_optimization(self, As, lr=None, n_outer_iter=10, **optim_kwargs):
-        """Algorithm 1: independent group descents, then one shared update."""
+    def _run_optimization(self, As, lr=None, n_outer_iter=20, **optim_kwargs):
+        """Algorithm 1: independent group descents, then one shared update.
+
+        Parameters
+        ----------
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+        lr : float or None, optional
+            Common step multiplier, divided by each matrix's layer participation count.
+            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+        n_outer_iter : int, optional
+            Number of outer iterations to allocate or run; each contains group
+            descents followed by one shared update in GroupMultiNeSS.
+        **optim_kwargs : dict
+            Learning rate, stopping, verbosity, and history options forwarded to optimization.
+        """
         lr = self._learning_rate(lr)
         stable_iterations = 0
         for outer_iter in range(n_outer_iter):
-            previous = self.get_shared_latent_space().copy()
             # Threads share parameter storage and histories; groups write disjoint
             # matrices and S stays fixed until all group descents have finished.
             Parallel(n_jobs=self.n_jobs, require='sharedmem')(
                 delayed(self._optimize_params)(key=group + 1, As=As, lr=lr,
                                                outer_iter=outer_iter, **optim_kwargs)
                 for group in self.unique_groups_)
-            self._optimization_step([0], key=0, As=As, lr=lr, iteration=0,
+            change = self._optimization_step([0], key=0, As=As, lr=lr, iteration=0,
                                     outer_iter=outer_iter, tol=optim_kwargs['tol'],
                                     verbose=optim_kwargs.get('verbose', False) and
                                     outer_iter % optim_kwargs.get('verbose_interval', 1) == 0,
                                     save_latent_history=optim_kwargs.get('save_latent_history', False),
-                                    save_nll_history=optim_kwargs.get('save_nll_history', True))
-            change = frobenius_error(previous, self.get_shared_latent_space(), relative=True)
-            self.convergence_history_[outer_iter][0].append(change)
+                                    save_nll_history=optim_kwargs.get('save_nll_history', True),
+                                    save_convergence_history=optim_kwargs.get('save_convergence_history', True))
             stable_iterations = stable_iterations + 1 if change <= optim_kwargs['tol'] else 0
             self.n_outer_iter_ = outer_iter + 1
             if stable_iterations >= optim_kwargs['patience']:
                 break
 
     def _error_components(self, key, true_params, estimates):
+        """Select the ground-truth and estimated components for one history panel.
+
+        Parameters
+        ----------
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+        true_params : tuple of np.ndarray
+            Ground-truth matrices by component type: shared, optionally group, then individual.
+        estimates : list of np.ndarray
+            Estimated matrices grouped by component type.
+
+        Returns
+        -------
+        iterable of tuple
+            Plot label, reference matrix, and estimated matrix for each relevant component.
+        """
         if key == 0:
             return [(r'$S$', true_params[0], estimates[0])]
         group = key - 1
@@ -280,7 +344,8 @@ class GroupMultiNeSS(BaseGroupMultiNeSSRefined, BaseRefitting):
     """GroupMultiNeSS with direct nuclear-norm penalties.
 
     rho_0 penalizes S, rho_k penalizes each Q_k, and rho_kl penalizes each R_kl.
-    None defaults are 2*sqrt(M*n), 2*sqrt(m_k*n), and 2*sqrt(n), respectively.
+    None defaults are c_rho*sqrt(M*n), c_rho*sqrt(m_k*n), and c_rho*sqrt(n),
+    respectively, with c_rho=3. Explicit penalties override their scaled defaults.
     rho_k and rho_kl accept scalars or sequences in group and input-layer order.
     Group labels remain 0..K-1; optimization/history keys are 0 for S and 1..K
     for group descents. init_rank=None leaves initialization untruncated.
@@ -288,7 +353,36 @@ class GroupMultiNeSS(BaseGroupMultiNeSSRefined, BaseRefitting):
 
     def __init__(self, group_indices, rho_0=None, rho_k=None, rho_kl=None,
                  edge_distrib='normal', max_rank=None, init_rank=None, sigmas=None,
-                 loops_allowed=True, n_jobs=None, refit_threshold=1e-8):
+                 loops_allowed=True, n_jobs=None, refit_threshold=1e-8, c_rho=3.):
+        """Initialize GroupMultiNeSS without fitting parameter matrices.
+
+        Parameters
+        ----------
+        group_indices : list of int
+            Zero-based group assignment for each input layer; labels must span 0..K-1.
+        rho_0 : float or None, optional
+            Shared penalty; None uses c_rho * sqrt(n_layers * n_nodes).
+        rho_k : float or array-like or None, optional
+            Group penalties in group order; None uses c_rho * sqrt(group_size * n_nodes).
+        rho_kl : float or array-like or None, optional
+            Individual penalties in input-layer order; None uses c_rho * sqrt(n_nodes).
+        edge_distrib : str, optional
+            Edge distribution: 'normal', 'bernoulli', or 'poisson'.
+        max_rank : int or None, optional
+            Maximum fitted component rank; None uses floor(sqrt(n_nodes)).
+        init_rank : int or None, optional
+            Initialization rank; None leaves averages untruncated.
+        sigmas : float or array-like or None, optional
+            Positive Gaussian noise standard deviations, broadcastable over layers and edges.
+        loops_allowed : bool, optional
+            Whether diagonal entries contribute to fitting and expected adjacency.
+        n_jobs : int or None, optional
+            Number of joblib threads for independent group descents.
+        refit_threshold : float, optional
+            Eigenvalue magnitude below which component directions are omitted from refitting.
+        c_rho : float, default=3
+            Finite nonnegative multiplier for penalties left as None.
+        """
         BaseGroupMultiNeSSRefined.__init__(self, group_indices=group_indices, edge_distrib=edge_distrib,
                                            max_rank=max_rank, init_rank=init_rank, sigmas=sigmas,
                                            loops_allowed=loops_allowed, n_jobs=n_jobs)
@@ -297,13 +391,45 @@ class GroupMultiNeSS(BaseGroupMultiNeSSRefined, BaseRefitting):
         self.rho_0 = rho_0
         self.rho_k = rho_k
         self.rho_kl = rho_kl
+        self.c_rho = c_rho
 
     def _compute_projected_map(self, idx, lr, key):
+        """Construct the proximal projection for one parameter update.
+
+        Parameters
+        ----------
+        idx : int
+            Index of the fitted parameter matrix.
+        lr : float or None, optional
+            Common step multiplier, divided by each matrix's layer participation count.
+            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+
+        Returns
+        -------
+        callable
+            Matrix projection with the selected threshold and rank limit.
+        """
         mask = self._param_participance_masks[idx]
         penalty = self._compute_penalty_coef(idx=idx, key=key)
         return partial(soft_thresholding_operator, threshold=penalty * lr / mask.sum(), max_rank=self.max_rank)
 
     def _compute_penalty_coef(self, idx, key):
+        """Look up the penalty for a shared, group, or individual parameter matrix.
+
+        Parameters
+        ----------
+        idx : int
+            Index of the fitted parameter matrix.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+
+        Returns
+        -------
+        float
+            Nuclear-norm penalty before participation and learning-rate scaling.
+        """
         params = self._key_2_hyperparams_dict[key]
         if idx == 0:
             return params['rho_0']
@@ -314,14 +440,19 @@ class GroupMultiNeSS(BaseGroupMultiNeSSRefined, BaseRefitting):
         return params['rho_kl'][idx_in_group]
 
     def _make_key_2_hyperparams_dict(self):
-        rho_0 = 2. * np.sqrt(self.n_layers_ * self.n_nodes_) if self.rho_0 is None else self.rho_0
+        """Validate and resolve component penalties or oracle ranks for each descent.
+        """
+        if np.ndim(self.c_rho) != 0:
+            raise ValueError('c_rho must be a scalar')
+        self._validate_penalty(self.c_rho, 'c_rho')
+        rho_0 = self.c_rho * np.sqrt(self.n_layers_ * self.n_nodes_) if self.rho_0 is None else self.rho_0
         if not np.isscalar(rho_0):
             raise ValueError('rho_0 must be a scalar')
         rho_k = if_scalar_or_given_length_array(
-            2. * np.sqrt(self.group_sizes_ * self.n_nodes_) if self.rho_k is None else self.rho_k,
+            self.c_rho * np.sqrt(self.group_sizes_ * self.n_nodes_) if self.rho_k is None else self.rho_k,
             length=self.n_groups_, name='rho_k')
         rho_kl = if_scalar_or_given_length_array(
-            2. * np.sqrt(self.n_nodes_) if self.rho_kl is None else self.rho_kl,
+            self.c_rho * np.sqrt(self.n_nodes_) if self.rho_kl is None else self.rho_kl,
             length=self.n_layers_, name='rho_kl')
         self._validate_penalty(rho_0, 'rho_0')
         self._validate_penalty(rho_k, 'rho_k')
@@ -330,118 +461,154 @@ class GroupMultiNeSS(BaseGroupMultiNeSSRefined, BaseRefitting):
             group + 1: {'rho_k': rho_k[group], 'rho_kl': rho_kl[self.group_indices == group]}
             for group in self.unique_groups_}}
 
-    def fit(self, As, lr=None, max_iter=100, tol=1e-3, patience=10, refit=True,
-            n_outer_iter=10, verbose=False, verbose_interval=1,
-            save_latent_history=False, save_nll_history=True):
+    def fit(self, As, lr=None, max_iter=100, tol=1e-3, patience=1, refit=True,
+            n_outer_iter=20, verbose=False, verbose_interval=1,
+            save_latent_history=False, save_nll_history=True, save_convergence_history=True):
         """Fit Algorithm 1, then jointly refit every nonzero parameter matrix.
 
-        max_iter limits each group descent; n_outer_iter defaults to 10 outer iterations.
+        max_iter limits each group descent; n_outer_iter defaults to 20 outer iterations.
         tol and patience control consecutive small RFE changes in Q_k and S.
         lr is a common scalar scale, divided once by each matrix's layer
         participation count. Defaults are 1 for Gaussian/Poisson and 3 for Bernoulli.
         All distributions use fixed steps without backtracking.
         Each fit initializes all parameter matrices from the supplied data.
+
+        Parameters
+        ----------
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+        lr : float or None, optional
+            Common step multiplier, divided by each matrix's layer participation count.
+            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+        max_iter : int, default=100
+            Maximum number of iterations per component descent.
+        tol : float, default=1e-3
+            Relative Frobenius change at or below which an iteration is stable.
+        patience : int, default=1
+            Number of consecutive stable component updates required to stop.
+        refit : bool, default=True
+            Jointly refit nonzero component directions after optimization.
+        n_outer_iter : int, default=20
+            Number of outer iterations to allocate or run; each contains group
+            descents followed by one shared update in GroupMultiNeSS.
+        verbose : bool, optional
+            Print NLL and the current RFE of S or Q_k at the requested interval.
+        verbose_interval : int, default=1
+            Print every this many iterations, starting at the first update.
+        save_latent_history : bool, default=False
+            Store latent matrix snapshots for ground-truth error plots.
+            Component convergence is saved independently.
+        save_nll_history : bool, default=True
+            Store NLL after each optimization step independently of latent history.
+        save_convergence_history : bool, default=True
+            Store one scalar RFE per component update for convergence plots,
+            without retaining matrices. False keeps only last_convergence_.
+
+        Returns
+        -------
+        self
+            Fitted model.
+
+        Notes
+        -----
+        Verbose output monitors Q_k inside each group descent and S after
+        each shared update. Scalar convergence, latent matrix, and NLL
+        histories are controlled independently.
         """
         self._validate_optim_params(max_iter, tol, patience, verbose_interval, n_outer_iter)
         lr = self._learning_rate(lr)
         As = self._validate_input(As)
         self._fit(As, lr=lr, n_outer_iter=n_outer_iter, max_iter=max_iter, tol=tol, patience=patience,
                   refit=refit, verbose=verbose, verbose_interval=verbose_interval,
-                  save_latent_history=save_latent_history, save_nll_history=save_nll_history)
+                  save_latent_history=save_latent_history, save_nll_history=save_nll_history,
+                  save_convergence_history=save_convergence_history)
         return self
 
 
 class GroupMultiNeSSCV(GroupMultiNeSS, BaseMultiNeSSRefinedCV):
-    """GroupMultiNeSS with shared or full first-outer-iteration edge CV.
+    """GroupMultiNeSS with edge CV over one common penalty multiplier.
 
-    param_grid accepts rho_0 and, for full CV, rho_k. A rho_k grid can be a
-    sequence used for every group, or a dict keyed by zero-based group labels.
-    Values are actual penalties; rho_kl is linked to rho_k/sqrt(m_k).
-    Default grids multiply each oracle rate by [0.03, 0.1, 0.3, 1, 3, 10].
+    param_grid accepts c_rho (default: [0.03, 0.1, 0.3, 1, 3, 10]) or rho_0.
+    Candidates set all penalties to their scaled values, replacing constructor
+    penalties. Each candidate completes the outer loop and optional joint refit.
     """
 
     def __init__(self, group_indices, param_grid=None, edge_distrib='normal',
                  rho_0=None, rho_k=None, rho_kl=None, loops_allowed=True,
                  cv_folds=3, test_prop=0.1, max_rank=None, init_rank=None,
                  sigmas=None, n_jobs=None, refit_threshold=1e-8,
-                 fix_layer_split=False, use_1se_rule=False, random_seed=None, cv_type='shared'):
+                 fix_layer_split=False, use_1se_rule=False, random_seed=None, c_rho=3.):
+        """Initialize GroupMultiNeSSCV without fitting parameter matrices.
+
+        Parameters
+        ----------
+        group_indices : list of int
+            Zero-based group assignment for each input layer; labels must span 0..K-1.
+        param_grid : dict or None, optional
+            One candidate sequence under 'c_rho' or 'rho_0'. None searches
+            c_rho in [0.03, 0.1, 0.3, 1, 3, 10]. Candidate penalties replace
+            constructor rho values using the common square-root scaling.
+        edge_distrib : str, optional
+            Edge distribution: 'normal', 'bernoulli', or 'poisson'.
+        rho_0 : float or None, optional
+            Shared penalty; None uses c_rho * sqrt(n_layers * n_nodes).
+        rho_k : float or array-like or None, optional
+            Group penalties in group order; None uses c_rho * sqrt(group_size * n_nodes).
+        rho_kl : float or array-like or None, optional
+            Individual penalties in input-layer order; None uses c_rho * sqrt(n_nodes).
+        loops_allowed : bool, optional
+            Whether diagonal entries contribute to fitting and expected adjacency.
+        cv_folds : int or None, optional
+            Number of repeated edge holdouts; None uses a single holdout.
+        test_prop : float, optional
+            Fraction of observed edges held out in each split, strictly between zero and one.
+        max_rank : int or None, optional
+            Maximum fitted component rank; None uses floor(sqrt(n_nodes)).
+        init_rank : int or None, optional
+            Initialization rank; None leaves averages untruncated.
+        sigmas : float or array-like or None, optional
+            Positive Gaussian noise standard deviations, broadcastable over layers and edges.
+        n_jobs : int or None, optional
+            Number of joblib threads for independent group descents.
+        refit_threshold : float, optional
+            Eigenvalue magnitude below which component directions are omitted from refitting.
+        fix_layer_split : bool, optional
+            Whether all layers use the same held-out edge positions.
+        use_1se_rule : bool, optional
+            Choose the largest candidate within one standard error of the minimum mean NLL.
+        random_seed : int or None, optional
+            Seed for reproducible training and held-out edge splits.
+        c_rho : float, default=3
+            Finite nonnegative multiplier for penalties left as None.
+        """
         BaseMultiNeSSRefinedCV.__init__(self, param_grid=param_grid, cv_folds=cv_folds,
                                         test_prop=test_prop, loops_allowed=loops_allowed,
                                         fix_layer_split=fix_layer_split, use_1se_rule=use_1se_rule,
-                                        random_seed=random_seed, cv_type=cv_type)
+                                        random_seed=random_seed)
         GroupMultiNeSS.__init__(self, group_indices=group_indices, rho_0=rho_0, rho_k=rho_k,
                                 rho_kl=rho_kl, edge_distrib=edge_distrib, max_rank=max_rank,
                                 init_rank=init_rank, sigmas=sigmas, loops_allowed=loops_allowed,
-                                n_jobs=n_jobs, refit_threshold=refit_threshold)
-
-    def _make_key_2_hyperparams_grid_dict(self):
-        allowed = {'rho_0', 'rho_k'} if self.cv_type == 'full' else {'rho_0'}
-        if self.param_grid is not None and set(self.param_grid) - allowed:
-            raise ValueError(f'{self.cv_type} CV param_grid only accepts {sorted(allowed)}')
-        BaseMultiNeSSRefinedCV._make_key_2_hyperparams_grid_dict(self)
-        if self.cv_type == 'full':
-            group_grid = None if self.param_grid is None else self.param_grid.get('rho_k')
-            if isinstance(group_grid, dict) and set(group_grid) - set(self.unique_groups_):
-                raise ValueError('rho_k grids must use existing zero-based group labels')
-            self._key_2_hyperparams_grid.update({group + 1: {'rho_k': self._penalty_grid(
-                'rho_k', np.sqrt(self.n_nodes_ * self.group_sizes_[group]), group=group)}
-                for group in self.unique_groups_})
+                                n_jobs=n_jobs, refit_threshold=refit_threshold, c_rho=c_rho)
 
     def _set_cv_penalties(self, params, key):
-        self._set_hyperparams(params, key)
-        if key == 0 and self.cv_type == 'shared':
-            rho_0 = params['rho_0']
-            for group in self.unique_groups_:
-                self._key_2_hyperparams_dict[group + 1]['rho_k'] = (
-                    rho_0 * np.sqrt(self.group_sizes_[group] / self.n_layers_))
-                self._key_2_hyperparams_dict[group + 1]['rho_kl'] = np.full(
-                    self.group_sizes_[group], rho_0 / np.sqrt(self.n_layers_))
-        elif key > 0:
-            self._key_2_hyperparams_dict[key]['rho_kl'] = np.full(
-                self.group_sizes_[key - 1], params['rho_k'] / np.sqrt(self.group_sizes_[key - 1]))
+        """Apply a candidate's common scaling to every component penalty.
 
-    def _cv_search(self, As, n_outer_iter, refit, optim_kwargs):
-        if self.cv_type == 'full':
-            self._cv_full(As, n_outer_iter, refit, optim_kwargs)
-        else:
-            self._cv_shared(As, n_outer_iter, refit, optim_kwargs)
-
-    def _cv_full(self, As, n_outer_iter, refit, optim_kwargs):
-        # Keep a fold's group fits with its own S initializer and edge mask. S CV
-        # uses these same training/test edges, never full-data group estimates.
-        folds = []
-        lr = self._learning_rate(optim_kwargs['lr'])
-        inner_kwargs = {**optim_kwargs, 'lr': lr}
-        with ExitStack() as stack:
-            for train, test in self._cv_splits(As):
-                candidate = stack.enter_context(closing(self._new_cv_model(train, n_outer_iter)))
-                initial = candidate.get_all_fitted_matrices().copy()
-                folds.append((candidate, train, test, initial))
-                for key in range(1, self.n_groups_ + 1):
-                    mask = candidate._param_participance_masks[key]
-                    for params in self._cv_results[key]:
-                        candidate._set_matrices(initial)
-                        candidate._set_cv_penalties({'rho_k': params[0]}, key)
-                        candidate._optimize_params(key=key, As=train, **inner_kwargs)
-                        self._cv_results[key][params].append(candidate._compute_nll(test, obs_mask=mask))
-            for key in range(1, self.n_groups_ + 1):
-                self._set_best_hyperparams(key)
-            for candidate, train, test, initial in folds:
-                candidate._set_matrices(initial)
-                candidate._key_2_hyperparams_dict = deepcopy(self._key_2_hyperparams_dict)
-                for key in range(1, self.n_groups_ + 1):
-                    candidate._optimize_params(key=key, As=train, **inner_kwargs)
-                group_fitted = candidate.get_all_fitted_matrices().copy()
-                for params in self._cv_results[0]:
-                    candidate._set_matrices(group_fitted)
-                    candidate._set_cv_penalties({'rho_0': params[0]}, 0)
-                    candidate._optimization_step([0], key=0, As=train, lr=lr, iteration=0,
-                                                 outer_iter=0, verbose=False, tol=optim_kwargs['tol'],
-                                                 save_latent_history=False, save_nll_history=False)
-                    if refit:
-                        candidate.refit(train)
-                    self._cv_results[0][params].append(candidate._compute_nll(test))
-            self._set_best_hyperparams(0)
+        Parameters
+        ----------
+        params : dict
+            One selected c_rho or rho_0 value defining all linked penalties.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+        """
+        rho_0 = (params['c_rho'] * np.sqrt(self.n_layers_ * self.n_nodes_)
+                 if 'c_rho' in params else params['rho_0'])
+        self._set_hyperparams({'rho_0': rho_0}, key)
+        for group in self.unique_groups_:
+            self._key_2_hyperparams_dict[group + 1]['rho_k'] = (
+                rho_0 * np.sqrt(self.group_sizes_[group] / self.n_layers_))
+            self._key_2_hyperparams_dict[group + 1]['rho_kl'] = np.full(
+                self.group_sizes_[group], rho_0 / np.sqrt(self.n_layers_))
 
 
 class OracleGroupMultiNeSS(BaseGroupMultiNeSSRefined, BaseOracleMultiNeSS):
@@ -451,6 +618,27 @@ class OracleGroupMultiNeSS(BaseGroupMultiNeSSRefined, BaseOracleMultiNeSS):
                  sigmas: Optional[Union[float, List[float], np.ndarray]] = None,
                  loops_allowed: bool = True,
                  n_jobs: Optional[int] = None):
+        """Initialize OracleGroupMultiNeSS without fitting parameter matrices.
+
+        Parameters
+        ----------
+        group_indices : list of int
+            Zero-based group assignment for each input layer; labels must span 0..K-1.
+        d_shared : int
+            Fixed rank of the shared component.
+        d_groups : array-like of int
+            Fixed rank for each group component, in group order.
+        d_individs : int or array-like of int
+            Fixed individual ranks, supplied as a scalar or in input-layer order.
+        edge_distrib : str, optional
+            Edge distribution: 'normal', 'bernoulli', or 'poisson'.
+        sigmas : float or array-like or None, optional
+            Positive Gaussian noise standard deviations, broadcastable over layers and edges.
+        loops_allowed : bool, optional
+            Whether diagonal entries contribute to fitting and expected adjacency.
+        n_jobs : int or None, optional
+            Number of joblib threads for independent group descents.
+        """
 
         BaseGroupMultiNeSSRefined.__init__(self, group_indices=group_indices,
                                            edge_distrib=edge_distrib, sigmas=sigmas,
@@ -460,6 +648,8 @@ class OracleGroupMultiNeSS(BaseGroupMultiNeSSRefined, BaseOracleMultiNeSS):
         self.d_individs = d_individs
 
     def _make_key_2_hyperparams_dict(self):
+        """Validate and resolve component penalties or oracle ranks for each descent.
+        """
         d_shared = int(if_scalar_or_given_length_array(self.d_shared, length=1, name='d_shared')[0])
         d_groups = if_scalar_or_given_length_array(self.d_groups, length=self.n_groups_, name='d_groups')
         d_individs = if_scalar_or_given_length_array(self.d_individs, length=self.n_layers_, name='d_individs')
@@ -469,6 +659,20 @@ class OracleGroupMultiNeSS(BaseGroupMultiNeSSRefined, BaseOracleMultiNeSS):
             for group in self.unique_groups_}}
 
     def _compute_threshold_rank(self, idx, key):
+        """Look up the fixed rank for a shared, group, or individual component.
+
+        Parameters
+        ----------
+        idx : int
+            Index of the fitted parameter matrix.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+
+        Returns
+        -------
+        int
+            Rank used by the hard-thresholding projection.
+        """
         params = self._key_2_hyperparams_dict[key]
         if idx == 0:
             return params['d_shared']

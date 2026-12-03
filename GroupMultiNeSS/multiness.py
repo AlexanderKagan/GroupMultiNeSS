@@ -165,12 +165,40 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
 
     def __init__(self, edge_distrib="normal", loops_allowed=True,
                  max_rank=None, init_rank=None, sigmas=None):
+        """Initialize BaseMultiNeSSRefined without fitting parameter matrices.
+
+        Parameters
+        ----------
+        edge_distrib : str, optional
+            Edge distribution: 'normal', 'bernoulli', or 'poisson'.
+        loops_allowed : bool, optional
+            Whether diagonal entries contribute to fitting and expected adjacency.
+        max_rank : int or None, optional
+            Maximum fitted component rank; None uses floor(sqrt(n_nodes)).
+        init_rank : int or None, optional
+            Initialization rank; None leaves averages untruncated.
+        sigmas : float or array-like or None, optional
+            Positive Gaussian noise standard deviations, broadcastable over layers and edges.
+        """
         super().__init__(edge_distrib=edge_distrib, loops_allowed=loops_allowed)
         self.max_rank = max_rank
         self.init_rank = init_rank
         self.sigmas = sigmas
 
     def _initialization_data(self, As):
+        """Transform observations to natural-parameter space for initialization.
+
+        Parameters
+        ----------
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+
+        Returns
+        -------
+        np.ndarray
+            Adjacency data transformed for finite natural-parameter initialization.
+        """
         # Work in the natural-parameter space for non-identity links.
         if self.edge_distrib == "bernoulli":
             probabilities = np.clip(As, 1e-3, 1. - 1e-3)
@@ -185,7 +213,16 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
         return As
 
     def _optimized_params_init(self, As, key=0):
-        """Initialize S from the average, then R from layer residuals."""
+        """Initialize S from the average, then R from layer residuals.
+
+        Parameters
+        ----------
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+        """
         As = self._initialization_data(As)
         shared = hard_thresholding_operator(np.nansum(As, axis=0) / self.n_layers_,
                                            max_rank=self.init_rank)
@@ -196,6 +233,22 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
 
     def _update_history(self, nll, key, outer_iter=0,
                         save_nll_history=True, save_latent_history=False):
+        """Append requested likelihood values and independent matrix snapshots.
+
+        Parameters
+        ----------
+        nll : float
+            Unpenalized negative log-likelihood after the current update.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+        outer_iter : int, optional
+            Zero-based outer iteration used to index histories.
+        save_nll_history : bool, default=True
+            Store NLL after each optimization step independently of latent history.
+        save_latent_history : bool, default=False
+            Store latent matrix snapshots for ground-truth error plots.
+            Component convergence is saved independently.
+        """
         history_key = self._key_2_history_key[key]
         if save_nll_history:
             self.nll_history_[outer_iter][history_key].append(nll)
@@ -204,27 +257,52 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
                 [matrix.copy() for matrix in self.get_all_fitted_matrices_by_type()])
 
     def _make_key_2_history_key_dict(self):
+        """Map optimization keys to shared and group history labels.
+        """
         self._key_2_history_key = {0: "Shared component"}
 
     def _make_key_2_param_indices_dict(self):
+        """Map each descent to its ordered matrix updates.
+        """
         # Individual matrices first, shared matrix last.
         self._key_2_param_indices = {0: [*range(1, self.n_fitted_matrices), 0]}
 
     def _make_key_2_hyperparams_dict(self):
+        """Validate and resolve component penalties or oracle ranks for each descent.
+        """
         self._key_2_hyperparams_dict = {}
 
     def _init_keys(self):
+        """Initialize update indices, history labels, and per-descent hyperparameters.
+        """
         self._make_key_2_history_key_dict()
         self._make_key_2_param_indices_dict()
         self._make_key_2_hyperparams_dict()
 
     def _set_hyperparams(self, params_dict, key):
+        """Replace scalar or array-valued penalties for one optimization key.
+
+        Parameters
+        ----------
+        params_dict : dict
+            Penalty names and replacement values for the selected optimization key.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+        """
         for name, value in params_dict.items():
             old_value = self._key_2_hyperparams_dict[key][name]
             self._key_2_hyperparams_dict[key][name] = (
                 float(value) if np.isscalar(old_value) else np.full_like(old_value, value))
 
     def _init_history(self, n_outer_iter=1):
+        """Reset optimization counters, optional histories, and latest component RFEs.
+
+        Parameters
+        ----------
+        n_outer_iter : int, optional
+            Number of outer iterations to allocate or run; each contains group
+            descents followed by one shared update in GroupMultiNeSS.
+        """
         self._shm_lock = RLock()
         self.optim_info = {'n_svd_calls': 0}
         self.nll_history_ = [{name: [] for name in self._key_2_history_key.values()}
@@ -233,9 +311,12 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
                                 for _ in range(n_outer_iter)]
         self.convergence_history_ = [{key: [] for key in self._key_2_history_key}
                                     for _ in range(n_outer_iter)]
+        self.last_convergence_ = {}
         self.n_outer_iter_ = 0
 
     def _validate_hyperparams(self):
+        """Validate initialization ranks, fitted rank limits, and Gaussian noise scales.
+        """
         for name in ("init_rank", "max_rank"):
             rank = getattr(self, name)
             if rank is not None and (not isinstance(rank, (int, np.integer)) or
@@ -258,16 +339,59 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
 
     @staticmethod
     def _validate_penalty(value, name):
+        """Require finite, nonnegative nuclear-norm penalties.
+
+        Parameters
+        ----------
+        value : float or array-like
+            Penalty value or values to check for finiteness and nonnegativity.
+        name : str
+            Parameter name used for grid lookup or validation messages.
+
+        Returns
+        -------
+        float or array-like
+            Validated value, unchanged.
+        """
         if np.any(~np.isfinite(value)) or np.any(np.asarray(value) < 0):
             raise ValueError(f"{name} must be finite and nonnegative")
         return value
 
     @abstractmethod
     def _compute_projected_map(self, idx, lr, key) -> Callable:
+        """Construct the proximal projection for one parameter update.
+
+        Parameters
+        ----------
+        idx : int
+            Index of the fitted parameter matrix.
+        lr : float or None, optional
+            Common step multiplier, divided by each matrix's layer participation count.
+            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+
+        Returns
+        -------
+        callable
+            Matrix projection with the selected threshold and rank limit.
+        """
         raise NotImplementedError
 
     def _learning_rate(self, lr):
-        """Common scale; matrix updates divide it by participation count once."""
+        """Common scale; matrix updates divide it by participation count once.
+
+        Parameters
+        ----------
+        lr : float or None, optional
+            Common step multiplier, divided by each matrix's layer participation count.
+            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+
+        Returns
+        -------
+        float
+            Positive finite common step multiplier.
+        """
         lr = (3. if self.edge_distrib == 'bernoulli' else 1.) if lr is None else lr
         if np.ndim(lr) != 0:
             raise ValueError('lr must be a positive finite scalar')
@@ -277,6 +401,20 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
         return lr
 
     def _update_matrix(self, idx, lr, sample_grads, key):
+        """Apply a participation-normalized gradient and proximal matrix update.
+
+        Parameters
+        ----------
+        idx : int
+            Index of the fitted parameter matrix.
+        lr : float or None, optional
+            Common step multiplier, divided by each matrix's layer participation count.
+            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+        sample_grads : np.ndarray
+            Per-layer likelihood gradients with the same shape as the input tensor.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+        """
         # Both the gradient and proximal threshold use eta = lr / count.
         # Pass the unnormalized common scale to _compute_projected_map.
         mask = self._param_participance_masks[idx]
@@ -290,9 +428,24 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
 
     @property
     def n_fitted_matrices(self):
+        """Return the number of shared and individual parameter matrices.
+
+        Returns
+        -------
+        int
+            Number of stored parameter matrices.
+        """
         return 1 + self.n_layers_
 
     def _pre_fit(self, n_outer_iter=1):
+        """Allocate fresh parameter matrices and initialize hyperparameters and histories.
+
+        Parameters
+        ----------
+        n_outer_iter : int, optional
+            Number of outer iterations to allocate or run; each contains group
+            descents followed by one shared update in GroupMultiNeSS.
+        """
         shape = (self.n_fitted_matrices, self.n_nodes_, self.n_nodes_)
         self._init_param_matrices(np.zeros(shape))
         self._validate_hyperparams()
@@ -300,44 +453,153 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
         self._init_history(n_outer_iter=n_outer_iter)
 
     def _optimization_step(self, param_indices, key, As, lr, iteration, outer_iter,
-                           verbose, tol, save_latent_history, save_nll_history):
+                           verbose, tol, save_latent_history, save_nll_history,
+                           save_convergence_history=True):
+        """Update a component block and report its monitored matrix's relative change.
+
+        Parameters
+        ----------
+        param_indices : list of int
+            Matrix indices to update sequentially; the monitored S or Q_k is last.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+        lr : float or None, optional
+            Common step multiplier, divided by each matrix's layer participation count.
+            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+        iteration : int
+            Zero-based iteration within the current component descent.
+        outer_iter : int, optional
+            Zero-based outer iteration used to index histories.
+        verbose : bool, optional
+            Print NLL and the current RFE of S or Q_k at the requested interval.
+        tol : float, default=1e-3
+            Relative Frobenius change at or below which an iteration is stable.
+        save_latent_history : bool, default=False
+            Store latent matrix snapshots for ground-truth error plots.
+            Component convergence is saved independently.
+        save_nll_history : bool, default=True
+            Store NLL after each optimization step independently of latent history.
+        save_convergence_history : bool, default=True
+            Store one scalar RFE per component update for convergence plots,
+            without retaining matrices. False keeps only last_convergence_.
+
+        Returns
+        -------
+        float
+            Successive relative Frobenius error of S (key 0) or Q_k (key k).
+            The pre-update matrix supplies the denominator; zero-to-zero is 0,
+            and zero-to-nonzero is infinity.
+        """
+        previous = self.get_all_fitted_matrices()[key].copy()
         for idx in param_indices:
             self._update_matrix(idx, lr=lr, sample_grads=self._nll_sample_grads(As), key=key)
+        change = frobenius_error(previous, self.get_all_fitted_matrices()[key], relative=True)
         obs_mask = self._param_participance_masks[param_indices].any(0)
         nll = self._compute_nll(As, obs_mask=obs_mask)
         with self._shm_lock:
             self.optim_info['n_svd_calls'] += len(param_indices)
+            self.last_convergence_[key] = change
+            if save_convergence_history:
+                self.convergence_history_[outer_iter][key].append(change)
             self._update_history(nll, key=key, outer_iter=outer_iter,
                                  save_latent_history=save_latent_history,
                                  save_nll_history=save_nll_history)
         if verbose:
+            component = 'S' if key == 0 else f'Q_{key}'
             print(f"{self._key_2_history_key[key]}, outer_iter={outer_iter + 1}, "
-                  f"iteration={iteration + 1}, NLL={nll:.6g}")
-        return nll
+                  f"iteration={iteration + 1}, NLL={nll:.6g}, RFE({component})={change:.6g}")
+        return change
 
     def _optimize_params(self, key, As, lr, max_iter, tol, patience,
                          verbose=False, verbose_interval=1,
-                         save_latent_history=False, save_nll_history=True, outer_iter=0):
-        """Stop after `patience` consecutive small changes in S or Q_k."""
+                         save_latent_history=False, save_nll_history=True, outer_iter=0,
+                         save_convergence_history=True):
+        """Stop after `patience` consecutive small changes in S or Q_k.
+
+        Parameters
+        ----------
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+        lr : float or None, optional
+            Common step multiplier, divided by each matrix's layer participation count.
+            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+        max_iter : int, default=100
+            Maximum number of iterations per component descent.
+        tol : float, default=1e-3
+            Relative Frobenius change at or below which an iteration is stable.
+        patience : int, default=1
+            Number of consecutive stable component updates required to stop.
+        verbose : bool, optional
+            Print NLL and the current RFE of S or Q_k at the requested interval.
+        verbose_interval : int, default=1
+            Print every this many iterations, starting at the first update.
+        save_latent_history : bool, default=False
+            Store latent matrix snapshots for ground-truth error plots.
+            Component convergence is saved independently.
+        save_nll_history : bool, default=True
+            Store NLL after each optimization step independently of latent history.
+        outer_iter : int, optional
+            Zero-based outer iteration used to index histories.
+        save_convergence_history : bool, default=True
+            Store one scalar RFE per component update for convergence plots,
+            without retaining matrices. False keeps only last_convergence_.
+
+        Returns
+        -------
+        int
+            Number of completed iterations in this descent.
+        """
         stable_iterations = 0
         for iteration in range(max_iter):
-            previous = self.get_all_fitted_matrices()[key].copy()
-            self._optimization_step(self._key_2_param_indices[key], key=key, As=As, lr=lr,
+            change = self._optimization_step(self._key_2_param_indices[key], key=key, As=As, lr=lr,
                                     iteration=iteration, outer_iter=outer_iter, tol=tol,
                                     verbose=verbose and iteration % verbose_interval == 0,
                                     save_latent_history=save_latent_history,
-                                    save_nll_history=save_nll_history)
-            change = frobenius_error(previous, self.get_all_fitted_matrices()[key], relative=True)
-            self.convergence_history_[outer_iter][key].append(change)
+                                    save_nll_history=save_nll_history,
+                                    save_convergence_history=save_convergence_history)
             stable_iterations = stable_iterations + 1 if change <= tol else 0
             if stable_iterations >= patience:
                 break
         return iteration + 1
 
     def _run_optimization(self, As, n_outer_iter=1, **optim_kwargs):
+        """Run the model's component updates and record the completed iteration count.
+
+        Parameters
+        ----------
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+        n_outer_iter : int, optional
+            Number of outer iterations to allocate or run; each contains group
+            descents followed by one shared update in GroupMultiNeSS.
+        **optim_kwargs : dict
+            Learning rate, stopping, verbosity, and history options forwarded to optimization.
+        """
         self.n_outer_iter_ = self._optimize_params(As=As, key=0, **optim_kwargs)
 
     def _fit(self, As, n_outer_iter=1, refit=True, **optim_kwargs):
+        """Initialize from observations, optimize, and optionally refit all component directions.
+
+        Parameters
+        ----------
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+        n_outer_iter : int, optional
+            Number of outer iterations to allocate or run; each contains group
+            descents followed by one shared update in GroupMultiNeSS.
+        refit : bool, default=True
+            Jointly refit nonzero component directions after optimization.
+        **optim_kwargs : dict
+            Learning rate, stopping, verbosity, and history options forwarded to optimization.
+        """
         self._pre_fit(n_outer_iter=n_outer_iter)
         self._optimized_params_init(As, key=0)
         self._run_optimization(As, n_outer_iter=n_outer_iter, **optim_kwargs)
@@ -346,6 +608,22 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
 
     @staticmethod
     def _validate_optim_params(max_iter, tol, patience, verbose_interval, n_outer_iter=1):
+        """Validate iteration counts, reporting interval, and stopping tolerance.
+
+        Parameters
+        ----------
+        max_iter : int, default=100
+            Maximum number of iterations per component descent.
+        tol : float, default=1e-3
+            Relative Frobenius change at or below which an iteration is stable.
+        patience : int, default=1
+            Number of consecutive stable component updates required to stop.
+        verbose_interval : int, default=1
+            Print every this many iterations, starting at the first update.
+        n_outer_iter : int, optional
+            Number of outer iterations to allocate or run; each contains group
+            descents followed by one shared update in GroupMultiNeSS.
+        """
         for name, value in (("max_iter", max_iter), ("patience", patience),
                             ("verbose_interval", verbose_interval), ("n_outer_iter", n_outer_iter)):
             if not isinstance(value, (int, np.integer)) or value < 1:
@@ -442,7 +720,20 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
                 for param_name, true_param, pred_param in zip(param_names, true_params, estimate_params)}
 
     def get_error_history(self, *true_params, relative_errors=True):
-        """Return error curves and inner-loop boundaries, indexed by integer keys."""
+        """Return error curves and inner-loop boundaries, indexed by integer keys.
+
+        Parameters
+        ----------
+        *true_params : np.ndarray
+            Ground-truth matrices by type: shared, optionally group, then individual.
+        relative_errors : bool, default=True
+            Normalize each error by the Frobenius norm of its reference matrix.
+
+        Returns
+        -------
+        dict
+            Per-key component curves and cumulative outer-iteration boundaries.
+        """
         if not any(values for history in self.latent_history_ for values in history.values()):
             raise ValueError("Fit with save_latent_history=True to access latent history")
         if len(true_params) != len(self._get_all_fitted_parameter_names()):
@@ -466,9 +757,47 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
         return result
 
     def _error_components(self, key, true_params, estimates):
+        """Select the ground-truth and estimated components for one history panel.
+
+        Parameters
+        ----------
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+        true_params : tuple of np.ndarray
+            Ground-truth matrices by component type: shared, optionally group, then individual.
+        estimates : list of np.ndarray
+            Estimated matrices grouped by component type.
+
+        Returns
+        -------
+        iterable of tuple
+            Plot label, reference matrix, and estimated matrix for each relevant component.
+        """
         return zip((r"$S$", r"$R_\ell$"), true_params, estimates)
 
     def _plot_history(self, histories, ylabel, n_cols, fontsize, figsize, shared_title=None):
+        """Plot component curves with titles and group outer-iteration underbraces.
+
+        Parameters
+        ----------
+        histories : dict
+            Curves indexed by optimization key, each with 'series' and 'outer_iter_ends'.
+        ylabel : str
+            Label for the vertical axis.
+        n_cols : int, optional
+            Maximum number of subplot columns.
+        fontsize : int, optional
+            Font size for plot labels, ticks, and titles.
+        figsize : tuple of float, optional
+            Figure width and height in inches.
+        shared_title : str or None, optional
+            Optional title override for the shared-component panel.
+
+        Returns
+        -------
+        tuple
+            Matplotlib figure and flattened array of subplot axes.
+        """
         keys = sorted(histories)
         n_cols = min(n_cols, len(keys))
         fig, axs = plt.subplots(ncols=n_cols, nrows=int(np.ceil(len(keys) / n_cols)), figsize=figsize)
@@ -478,7 +807,7 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
             for label, values in history['series'].items():
                 ax.plot(np.arange(1, len(values) + 1), values, label=label)
             if key == 0:
-                ax.set_xlabel('outer_iter', fontsize=fontsize)
+                ax.set_xlabel('outer_iter' if len(keys) > 1 else 'iteration', fontsize=fontsize)
             else:
                 mark_intervals_on_xaxis(ax, history['outer_iter_ends'], fontsize=fontsize)
             title = shared_title if key == 0 and shared_title is not None else self._key_2_history_key[key]
@@ -494,6 +823,28 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
 
     def plot_error_history(self, *true_params, relative_errors=True, n_cols=4,
                            fontsize=14, figsize=(12, 20), print_final_errors=True):
+        """Plot errors against ground truth using the saved latent matrix history.
+
+        Parameters
+        ----------
+        *true_params : np.ndarray
+            Ground-truth matrices by type: shared, optionally group, then individual.
+        relative_errors : bool, default=True
+            Normalize each error by the Frobenius norm of its reference matrix.
+        n_cols : int, optional
+            Maximum number of subplot columns.
+        fontsize : int, optional
+            Font size for plot labels, ticks, and titles.
+        figsize : tuple of float, optional
+            Figure width and height in inches.
+        print_final_errors : bool, default=True
+            Print the final value of each component error curve.
+
+        Returns
+        -------
+        tuple
+            Matplotlib figure and flattened array of subplot axes.
+        """
         histories = self.get_error_history(*true_params, relative_errors=relative_errors)
         fig, axs = self._plot_history(histories, 'Error', n_cols, fontsize, figsize)
         if print_final_errors:
@@ -508,6 +859,20 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
 
         Nuclear-norm shrinkage can increase NLL while reducing the penalized
         objective; these curves alone are not a monotonicity diagnostic.
+
+        Parameters
+        ----------
+        n_cols : int, optional
+            Maximum number of subplot columns.
+        fontsize : int, optional
+            Font size for plot labels, ticks, and titles.
+        figsize : tuple of float, optional
+            Figure width and height in inches.
+
+        Returns
+        -------
+        tuple
+            Matplotlib figure and flattened array of subplot axes.
         """
         histories = {}
         for key, name in self._key_2_history_key.items():
@@ -517,8 +882,48 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
                     values.extend(history[name])
                     ends.append(len(values))
             histories[key] = {'series': {'NLL': np.asarray(values)}, 'outer_iter_ends': ends}
-        fig, axs = self._plot_history(histories, 'Negative log-likelihood', n_cols, fontsize, figsize,
-                                     shared_title='Outer-loop convergence')
+        fig, axs = self._plot_history(histories, 'Negative log-likelihood', n_cols, fontsize, figsize)
+        plt.show()
+        return fig, axs
+
+    def plot_component_convergence(self, n_cols=4, fontsize=14, figsize=(12, 20)):
+        """Plot successive relative Frobenius changes in S and each Q_k.
+
+        Parameters
+        ----------
+        n_cols : int, default=4
+            Maximum number of subplot columns.
+        fontsize : int, default=14
+            Font size for labels and titles.
+        figsize : tuple of float, default=(12, 20)
+            Figure width and height in inches.
+
+        Returns
+        -------
+        tuple
+            Matplotlib figure and flattened array of axes. Group curves mark
+            outer iterations with underbraces, as in ``plot_nll_history``.
+
+        Notes
+        -----
+        Requires fitting with ``save_convergence_history=True`` (the default).
+        Matrix snapshots are not required. Each value is
+        ||X_new - X_old||_F / ||X_old||_F, including the first update from
+        initialization. Two zero matrices have RFE 0; leaving zero gives inf.
+        Refitting is excluded from these optimization curves.
+        """
+        if not any(values for history in self.convergence_history_ for values in history.values()):
+            raise ValueError('Fit with save_convergence_history=True to plot component convergence')
+        histories = {}
+        for key in self._key_2_history_key:
+            values, ends = [], []
+            for history in self.convergence_history_:
+                if history[key]:
+                    values.extend(history[key])
+                    ends.append(len(values))
+            label = r'$S$' if key == 0 else rf'$Q_{{{key}}}$'
+            histories[key] = {'series': {label: np.asarray(values)}, 'outer_iter_ends': ends}
+        fig, axs = self._plot_history(histories, 'Relative Frobenius error', n_cols, fontsize, figsize)
         plt.show()
         return fig, axs
 
@@ -526,25 +931,42 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
 class BaseMultiNeSSRefinedCV(BaseMultiNeSSRefined):
     """Edge CV with independent training initialization and candidate state.
 
-    ``shared`` searches rho_0 and links all other penalties by their oracle rates.
-    ``full`` searches each rho_k (with rho_kl = rho_k / sqrt(m_k)), then rho_0,
-    using the first outer iteration only. Selected penalties are reused thereafter.
+    Searches a common c_rho multiplier, or an equivalent rho_0 grid, and links
+    all penalties by their square-root rates. Selected penalties are reused
+    for the final fit from full-data initialization.
     cv_folds is the number of repeated edge holdouts of size test_prop; None uses
     one holdout. No held-out edge is used to initialize a training fit.
     """
 
     def __init__(self, param_grid=None, cv_folds=3, test_prop=0.1,
-                 fix_layer_split=False, use_1se_rule=False, random_seed=None,
-                 cv_type='shared', **kwargs):
+                 fix_layer_split=False, use_1se_rule=False, random_seed=None, **kwargs):
+        """Initialize BaseMultiNeSSRefinedCV without fitting parameter matrices.
+
+        Parameters
+        ----------
+        param_grid : dict or None, optional
+            One candidate sequence under 'c_rho' or 'rho_0'. None searches
+            c_rho in [0.03, 0.1, 0.3, 1, 3, 10]. Candidate penalties replace
+            constructor rho values using the common square-root scaling.
+        cv_folds : int or None, optional
+            Number of repeated edge holdouts; None uses a single holdout.
+        test_prop : float, optional
+            Fraction of observed edges held out in each split, strictly between zero and one.
+        fix_layer_split : bool, optional
+            Whether all layers use the same held-out edge positions.
+        use_1se_rule : bool, optional
+            Choose the largest candidate within one standard error of the minimum mean NLL.
+        random_seed : int or None, optional
+            Seed for reproducible training and held-out edge splits.
+        **kwargs : dict
+            Model initialization options forwarded to the base class.
+        """
         super().__init__(**kwargs)
-        if cv_type not in ('shared', 'full'):
-            raise ValueError("cv_type must be 'shared' or 'full'")
         if cv_folds is not None and (not isinstance(cv_folds, (int, np.integer)) or cv_folds < 1):
             raise ValueError("cv_folds must be a positive integer or None")
         if not 0 < test_prop < 1:
             raise ValueError("test_prop must lie strictly between 0 and 1")
         self.param_grid = param_grid
-        self.cv_type = cv_type
         self.cv_folds = cv_folds
         self.test_prop = test_prop
         self.fix_layer_split = fix_layer_split
@@ -552,19 +974,40 @@ class BaseMultiNeSSRefinedCV(BaseMultiNeSSRefined):
         self.random_seed = random_seed
 
     def _init_keys(self):
+        """Initialize update indices, history labels, and per-descent hyperparameters.
+        """
         super()._init_keys()
         self._make_key_2_hyperparams_grid_dict()
 
     def _make_key_2_hyperparams_grid_dict(self):
-        self._key_2_hyperparams_grid = {0: {'rho_0': self._penalty_grid('rho_0',
-                                      np.sqrt(self.n_nodes_ * self.n_layers_))}}
+        """Build one validated common-multiplier or shared-penalty candidate grid.
+        """
+        if self.param_grid is not None and (
+                not isinstance(self.param_grid, dict) or
+                set(self.param_grid) not in ({'c_rho'}, {'rho_0'})):
+            raise ValueError('param_grid must contain exactly one of c_rho or rho_0')
+        name = 'rho_0' if self.param_grid is not None and 'rho_0' in self.param_grid else 'c_rho'
+        scale = np.sqrt(self.n_nodes_ * self.n_layers_) if name == 'rho_0' else 1.
+        self._key_2_hyperparams_grid = {0: {name: self._penalty_grid(name, scale)}}
 
-    def _penalty_grid(self, name, scale, group=None):
+    def _penalty_grid(self, name, scale):
+        """Resolve and validate a nonempty one-dimensional penalty grid.
+
+        Parameters
+        ----------
+        name : str
+            Parameter name used for grid lookup or validation messages.
+        scale : float
+            Scale for the default candidate grid: 1 for c_rho or sqrt(M*n) for rho_0.
+
+        Returns
+        -------
+        np.ndarray
+            Distinct finite, nonnegative candidate values.
+        """
         grid = None if self.param_grid is None else self.param_grid.get(name)
         if isinstance(grid, dict):
-            if group is None:
-                raise ValueError(f"{name} requires a single grid")
-            grid = grid.get(group)
+            raise ValueError(f'{name} requires a single grid')
         if grid is None:
             grid = scale * np.array([0.03, 0.1, 0.3, 1., 3., 10.])
         grid = np.asarray(grid, dtype=float)
@@ -574,12 +1017,27 @@ class BaseMultiNeSSRefinedCV(BaseMultiNeSSRefined):
         return grid
 
     def _init_history(self, n_outer_iter=1):
+        """Reset optimization counters, optional histories, and latest component RFEs.
+
+        Parameters
+        ----------
+        n_outer_iter : int, optional
+            Number of outer iterations to allocate or run; each contains group
+            descents followed by one shared update in GroupMultiNeSS.
+        """
         super()._init_history(n_outer_iter=n_outer_iter)
         self._cv_results = {key: {params: [] for params in product(*grid.values())}
                             for key, grid in self._key_2_hyperparams_grid.items()}
         self._best_params_dict = {}
 
     def _set_best_hyperparams(self, key):
+        """Select the lowest mean held-out NLL, optionally using the one-SE rule.
+
+        Parameters
+        ----------
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+        """
         results = self._cv_results[key]
         params = list(results)
         scores = np.asarray(list(results.values()))
@@ -593,15 +1051,35 @@ class BaseMultiNeSSRefinedCV(BaseMultiNeSSRefined):
         self._set_cv_penalties(selected, key)
 
     def _set_cv_penalties(self, params, key):
-        self._set_hyperparams(params, key)
-        if self.cv_type == 'shared':
-            self._key_2_hyperparams_dict[0]['rho_kl'] = np.full(
-                self.n_layers_, params['rho_0'] / np.sqrt(self.n_layers_))
+        """Apply a candidate's common scaling to every component penalty.
 
-    def _cv_search(self, As, n_outer_iter, refit, optim_kwargs):
-        self._cv_shared(As, n_outer_iter, refit, optim_kwargs)
+        Parameters
+        ----------
+        params : dict
+            One selected c_rho or rho_0 value defining all linked penalties.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+        """
+        rho_0 = (params['c_rho'] * np.sqrt(self.n_layers_ * self.n_nodes_)
+                 if 'c_rho' in params else params['rho_0'])
+        self._set_hyperparams({'rho_0': rho_0}, key)
+        self._key_2_hyperparams_dict[0]['rho_kl'] = np.full(
+            self.n_layers_, rho_0 / np.sqrt(self.n_layers_))
 
     def _cv_splits(self, As):
+        """Generate training and held-out adjacency tensors with symmetric masks.
+
+        Parameters
+        ----------
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+
+        Yields
+        ------
+        tuple of np.ndarray
+            Training and held-out adjacency tensors; neither split is empty.
+        """
         rng = np.random.default_rng(self.random_seed)
         for _ in range(self.cv_folds or 1):
             splitter = MultipleNetworkTrainTestSplitter(
@@ -618,6 +1096,21 @@ class BaseMultiNeSSRefinedCV(BaseMultiNeSSRefined):
             yield train, test
 
     def _new_cv_model(self, train, n_outer_iter):
+        """Create a candidate with independent matrix storage and training-only initialization.
+
+        Parameters
+        ----------
+        train : np.ndarray
+            Training adjacency tensor with held-out entries replaced by NaN.
+        n_outer_iter : int, optional
+            Number of outer iterations to allocate or run; each contains group
+            descents followed by one shared update in GroupMultiNeSS.
+
+        Returns
+        -------
+        BaseMultiNeSSRefinedCV
+            Independent candidate; the caller must close its shared-memory allocation.
+        """
         candidate = copy(self)
         # A shallow model copy must never reuse or close the parent's allocation.
         candidate._param_matrices_shm = None
@@ -627,6 +1120,21 @@ class BaseMultiNeSSRefinedCV(BaseMultiNeSSRefined):
         return candidate
 
     def _cv_shared(self, As, n_outer_iter, refit, optim_kwargs):
+        """Evaluate each candidate on repeated edge holdouts and select its penalties.
+
+        Parameters
+        ----------
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+        n_outer_iter : int, optional
+            Number of outer iterations to allocate or run; each contains group
+            descents followed by one shared update in GroupMultiNeSS.
+        refit : bool, default=True
+            Jointly refit nonzero component directions after optimization.
+        optim_kwargs : dict
+            Learning rate, stopping, verbosity, and history options forwarded to optimization.
+        """
         for train, test in self._cv_splits(As):
             with closing(self._new_cv_model(train, n_outer_iter)) as candidate:
                 initial = candidate.get_all_fitted_matrices().copy()
@@ -640,23 +1148,65 @@ class BaseMultiNeSSRefinedCV(BaseMultiNeSSRefined):
         self._set_best_hyperparams(0)
 
     def _fit(self, As, n_outer_iter=1, refit=True, **optim_kwargs):
+        """Initialize from observations, optimize, and optionally refit all component directions.
+
+        Parameters
+        ----------
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+        n_outer_iter : int, optional
+            Number of outer iterations to allocate or run; each contains group
+            descents followed by one shared update in GroupMultiNeSS.
+        refit : bool, default=True
+            Jointly refit nonzero component directions after optimization.
+        **optim_kwargs : dict
+            Learning rate, stopping, verbosity, and history options forwarded to optimization.
+        """
         self._pre_fit(n_outer_iter=n_outer_iter)
         cv_kwargs = {**optim_kwargs, 'save_latent_history': False, 'save_nll_history': False,
-                     'verbose': False}
-        self._cv_search(As, n_outer_iter, refit, cv_kwargs)
+                     'save_convergence_history': False, 'verbose': False}
+        self._cv_shared(As, n_outer_iter, refit, cv_kwargs)
         self._optimized_params_init(As, key=0)
         self._run_optimization(As, n_outer_iter=n_outer_iter, **optim_kwargs)
         if refit:
             self.refit(As)
 
     def get_cv_results(self):
+        """Return an independent copy of per-candidate held-out NLL values.
+
+        Returns
+        -------
+        dict
+            Mapping from key 0 to candidate tuples and their fold NLL values.
+        """
         return deepcopy(self._cv_results)
 
     def get_best_params_dict(self):
+        """Return an independent copy of the selected CV parameter dictionary.
+
+        Returns
+        -------
+        dict
+            Mapping from key 0 to the selected c_rho or rho_0 value.
+        """
         return deepcopy(self._best_params_dict)
 
     def plot_cv_results(self, log_params=True, fontsize=12):
-        """Plot held-out NLL against actual rho values (log10 by default)."""
+        """Plot held-out NLL against the searched c_rho or rho_0 (log10 by default).
+
+        Parameters
+        ----------
+        log_params : bool, default=True
+            Plot the base-10 logarithm of candidate values; requires positive values.
+        fontsize : int, optional
+            Font size for plot labels, ticks, and titles.
+
+        Returns
+        -------
+        tuple
+            Matplotlib figure and array of CV subplot axes.
+        """
         results = self.get_cv_results()
         fig, axs = plt.subplots(1, len(results), figsize=(6 * len(results), 5), squeeze=False)
         for ax, (key, values) in zip(axs[0], sorted(results.items())):
@@ -667,7 +1217,8 @@ class BaseMultiNeSSRefinedCV(BaseMultiNeSSRefined):
             scores = np.asarray(list(values.values()))
             for fold in range(scores.shape[1]):
                 ax.plot(grid, scores[:, fold], marker='o', label=f'Fold={fold + 1}')
-            name = rf'$\rho_{{{key}}}$'
+            parameter = next(iter(self._key_2_hyperparams_grid[key]))
+            name = r'$c_\rho$' if parameter == 'c_rho' else r'$\rho_0$'
             ax.set_xlabel(r'$\log_{10}$' + f'({name})' if log_params else name, fontsize=fontsize)
             ax.set_ylabel('NLL', fontsize=fontsize)
             if key != 0:
@@ -681,80 +1232,216 @@ class BaseMultiNeSSRefinedCV(BaseMultiNeSSRefined):
 class MultiNeSS(BaseMultiNeSSRefined, BaseRefitting):
     """MultiNeSS with direct nuclear-norm penalties rho_0 and rho_kl.
 
-    None penalties become 2*sqrt(M*n) for S and 2*sqrt(n) for each R_l.
+    None penalties become c_rho*sqrt(M*n) for S and c_rho*sqrt(n) for each R_l,
+    with c_rho=3 by default. Explicit penalties override their scaled defaults.
     rho_kl may be a scalar or a sequence in input-layer order. init_rank=None
     leaves the averaging initializer untruncated; max_rank limits fitted ranks.
     """
 
     def __init__(self, rho_0=None, rho_kl=None, max_rank=None, init_rank=None,
-                 edge_distrib='normal', sigmas=None, loops_allowed=True, refit_threshold=1e-8):
+                 edge_distrib='normal', sigmas=None, loops_allowed=True, refit_threshold=1e-8,
+                 c_rho=3.):
+        """Initialize MultiNeSS without fitting parameter matrices.
+
+        Parameters
+        ----------
+        rho_0 : float or None, optional
+            Shared penalty; None uses c_rho * sqrt(n_layers * n_nodes).
+        rho_kl : float or array-like or None, optional
+            Individual penalties in input-layer order; None uses c_rho * sqrt(n_nodes).
+        max_rank : int or None, optional
+            Maximum fitted component rank; None uses floor(sqrt(n_nodes)).
+        init_rank : int or None, optional
+            Initialization rank; None leaves averages untruncated.
+        edge_distrib : str, optional
+            Edge distribution: 'normal', 'bernoulli', or 'poisson'.
+        sigmas : float or array-like or None, optional
+            Positive Gaussian noise standard deviations, broadcastable over layers and edges.
+        loops_allowed : bool, optional
+            Whether diagonal entries contribute to fitting and expected adjacency.
+        refit_threshold : float, optional
+            Eigenvalue magnitude below which component directions are omitted from refitting.
+        c_rho : float, default=3
+            Finite nonnegative multiplier for penalties left as None.
+        """
         BaseMultiNeSSRefined.__init__(self, edge_distrib=edge_distrib, max_rank=max_rank,
                                       init_rank=init_rank, sigmas=sigmas, loops_allowed=loops_allowed)
         BaseRefitting.__init__(self, edge_distrib=edge_distrib, max_rank=max_rank,
                                loops_allowed=loops_allowed, refit_threshold=refit_threshold)
         self.rho_0 = rho_0
         self.rho_kl = rho_kl
+        self.c_rho = c_rho
 
     def _compute_penalty_coef(self, idx, key):
+        """Look up the penalty for a shared, group, or individual parameter matrix.
+
+        Parameters
+        ----------
+        idx : int
+            Index of the fitted parameter matrix.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+
+        Returns
+        -------
+        float
+            Nuclear-norm penalty before participation and learning-rate scaling.
+        """
         params = self._key_2_hyperparams_dict[key]
         return params['rho_0'] if idx == 0 else params['rho_kl'][idx - 1]
 
     def _compute_projected_map(self, idx, lr, key):
+        """Construct the proximal projection for one parameter update.
+
+        Parameters
+        ----------
+        idx : int
+            Index of the fitted parameter matrix.
+        lr : float or None, optional
+            Common step multiplier, divided by each matrix's layer participation count.
+            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+        key : int
+            Optimization key: 0 for S, or 1..K for a group descent.
+
+        Returns
+        -------
+        callable
+            Matrix projection with the selected threshold and rank limit.
+        """
         penalty = self._compute_penalty_coef(idx, key)
         mask = self._param_participance_masks[idx]
         return partial(soft_thresholding_operator, threshold=penalty * lr / mask.sum(), max_rank=self.max_rank)
 
     def _make_key_2_hyperparams_dict(self):
-        rho_0 = 2. * np.sqrt(self.n_layers_ * self.n_nodes_) if self.rho_0 is None else self.rho_0
+        """Validate and resolve component penalties or oracle ranks for each descent.
+        """
+        if np.ndim(self.c_rho) != 0:
+            raise ValueError('c_rho must be a scalar')
+        self._validate_penalty(self.c_rho, 'c_rho')
+        rho_0 = self.c_rho * np.sqrt(self.n_layers_ * self.n_nodes_) if self.rho_0 is None else self.rho_0
         if not np.isscalar(rho_0):
             raise ValueError('rho_0 must be a scalar')
         rho_kl = if_scalar_or_given_length_array(
-            2. * np.sqrt(self.n_nodes_) if self.rho_kl is None else self.rho_kl,
+            self.c_rho * np.sqrt(self.n_nodes_) if self.rho_kl is None else self.rho_kl,
             length=self.n_layers_, name='rho_kl')
         self._key_2_hyperparams_dict = {0: {
             'rho_0': self._validate_penalty(rho_0, 'rho_0'),
             'rho_kl': self._validate_penalty(rho_kl, 'rho_kl')}}
 
-    def fit(self, As, lr=None, max_iter=100, tol=1e-3, patience=10, refit=True,
-            verbose=True, verbose_interval=1, save_latent_history=False, save_nll_history=True):
+    def fit(self, As, lr=None, max_iter=100, tol=1e-3, patience=1, refit=True,
+            verbose=True, verbose_interval=1, save_latent_history=False, save_nll_history=True,
+            save_convergence_history=True):
         """Fit R then S until S's successive RFE stays below tol for patience steps.
 
         lr scales the participation-normalized steps: 1 for Gaussian/Poisson
         and 3 for Bernoulli. Steps are fixed, without backtracking. All matrices
         are jointly refitted at the end.
+
+        Parameters
+        ----------
+        As : np.ndarray
+            Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
+            NaN entries are excluded from the likelihood.
+        lr : float or None, optional
+            Common step multiplier, divided by each matrix's layer participation count.
+            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+        max_iter : int, default=100
+            Maximum number of iterations per component descent.
+        tol : float, default=1e-3
+            Relative Frobenius change at or below which an iteration is stable.
+        patience : int, default=1
+            Number of consecutive stable component updates required to stop.
+        refit : bool, default=True
+            Jointly refit nonzero component directions after optimization.
+        verbose : bool, optional
+            Print NLL and the current RFE of S or Q_k at the requested interval.
+        verbose_interval : int, default=1
+            Print every this many iterations, starting at the first update.
+        save_latent_history : bool, default=False
+            Store latent matrix snapshots for ground-truth error plots.
+            Component convergence is saved independently.
+        save_nll_history : bool, default=True
+            Store NLL after each optimization step independently of latent history.
+        save_convergence_history : bool, default=True
+            Store one scalar RFE per component update for convergence plots,
+            without retaining matrices. False keeps only last_convergence_.
+
+        Returns
+        -------
+        self
+            Fitted model.
+
+        Notes
+        -----
+        Verbose output monitors S for MultiNeSS, Q_k inside each group descent,
+        and S after each shared update. Scalar convergence, latent matrix,
+        and NLL histories are controlled independently.
         """
         self._validate_optim_params(max_iter, tol, patience, verbose_interval)
         lr = self._learning_rate(lr)
         As = self._validate_input(As)
         self._fit(As, lr=lr, max_iter=max_iter, tol=tol, patience=patience, refit=refit,
                   verbose=verbose, verbose_interval=verbose_interval,
-                  save_latent_history=save_latent_history, save_nll_history=save_nll_history)
+                  save_latent_history=save_latent_history, save_nll_history=save_nll_history,
+                  save_convergence_history=save_convergence_history)
         return self
 
 
 class MultiNeSSCV(MultiNeSS, BaseMultiNeSSRefinedCV):
-    """CV for MultiNeSS; param_grid contains rho_0 candidates.
+    """CV for MultiNeSS using a common penalty multiplier.
 
-    shared links rho_kl to rho_0/sqrt(M); full tunes rho_0 with fixed rho_kl
-    (there are no group penalties to search in MultiNeSS).
+    param_grid accepts c_rho (default: [0.03, 0.1, 0.3, 1, 3, 10]) or rho_0.
+    Each candidate links rho_kl to rho_0/sqrt(M), replacing constructor penalties.
     """
 
     def __init__(self, param_grid=None, cv_folds=3, test_prop=0.1,
                  rho_0=None, rho_kl=None, edge_distrib='normal', max_rank=None,
                  init_rank=None, sigmas=None, loops_allowed=True, refit_threshold=1e-8,
-                 fix_layer_split=False, use_1se_rule=False, random_seed=None, cv_type='shared'):
+                 fix_layer_split=False, use_1se_rule=False, random_seed=None, c_rho=3.):
+        """Initialize MultiNeSSCV without fitting parameter matrices.
+
+        Parameters
+        ----------
+        param_grid : dict or None, optional
+            One candidate sequence under 'c_rho' or 'rho_0'. None searches
+            c_rho in [0.03, 0.1, 0.3, 1, 3, 10]. Candidate penalties replace
+            constructor rho values using the common square-root scaling.
+        cv_folds : int or None, optional
+            Number of repeated edge holdouts; None uses a single holdout.
+        test_prop : float, optional
+            Fraction of observed edges held out in each split, strictly between zero and one.
+        rho_0 : float or None, optional
+            Shared penalty; None uses c_rho * sqrt(n_layers * n_nodes).
+        rho_kl : float or array-like or None, optional
+            Individual penalties in input-layer order; None uses c_rho * sqrt(n_nodes).
+        edge_distrib : str, optional
+            Edge distribution: 'normal', 'bernoulli', or 'poisson'.
+        max_rank : int or None, optional
+            Maximum fitted component rank; None uses floor(sqrt(n_nodes)).
+        init_rank : int or None, optional
+            Initialization rank; None leaves averages untruncated.
+        sigmas : float or array-like or None, optional
+            Positive Gaussian noise standard deviations, broadcastable over layers and edges.
+        loops_allowed : bool, optional
+            Whether diagonal entries contribute to fitting and expected adjacency.
+        refit_threshold : float, optional
+            Eigenvalue magnitude below which component directions are omitted from refitting.
+        fix_layer_split : bool, optional
+            Whether all layers use the same held-out edge positions.
+        use_1se_rule : bool, optional
+            Choose the largest candidate within one standard error of the minimum mean NLL.
+        random_seed : int or None, optional
+            Seed for reproducible training and held-out edge splits.
+        c_rho : float, default=3
+            Finite nonnegative multiplier for penalties left as None.
+        """
         BaseMultiNeSSRefinedCV.__init__(self, param_grid=param_grid, cv_folds=cv_folds,
                                         test_prop=test_prop, fix_layer_split=fix_layer_split,
                                         use_1se_rule=use_1se_rule, random_seed=random_seed,
-                                        cv_type=cv_type, loops_allowed=loops_allowed)
+                                        loops_allowed=loops_allowed)
         MultiNeSS.__init__(self, rho_0=rho_0, rho_kl=rho_kl, edge_distrib=edge_distrib,
                            max_rank=max_rank, init_rank=init_rank, sigmas=sigmas,
-                           loops_allowed=loops_allowed, refit_threshold=refit_threshold)
-
-    def _make_key_2_hyperparams_grid_dict(self):
-        if self.param_grid is not None and set(self.param_grid) - {'rho_0'}:
-            raise ValueError('MultiNeSSCV param_grid only accepts rho_0')
-        BaseMultiNeSSRefinedCV._make_key_2_hyperparams_grid_dict(self)
+                           loops_allowed=loops_allowed, refit_threshold=refit_threshold, c_rho=c_rho)
 
 
 class BaseOracleMultiNeSS(BaseMultiNeSSRefined):
@@ -808,9 +1495,10 @@ class BaseOracleMultiNeSS(BaseMultiNeSSRefined):
 
     def fit(self, As: Union[List[np.ndarray], np.ndarray],
             lr: float = 1.,
-            max_iter: int = 100, tol=1e-3, patience=10,
+            max_iter: int = 100, tol=1e-3, patience=1,
             verbose=True, verbose_interval=1,
-            save_latent_history=False, save_nll_history=True, n_outer_iter=10):
+            save_latent_history=False, save_nll_history=True, n_outer_iter=20,
+            save_convergence_history=True):
         """
         Fit the oracle MultiNeSS model.
 
@@ -822,18 +1510,24 @@ class BaseOracleMultiNeSS(BaseMultiNeSSRefined):
             Learning rate for optimization.
         max_iter : int, default=100
             Maximum number of iterations.
-        tol : float, default=1e-5
+        tol : float, default=1e-3
             Convergence tolerance.
-        patience : int, default=10
+        patience : int, default=1
             Patience for early stopping.
         verbose : bool, default=True
             Print progress messages.
         verbose_interval : int, default=1
             Verbose print interval.
         save_latent_history : bool, default=False
-            Whether to store latent matrices at each iteration.
+            Store latent matrix snapshots for ground-truth error plots.
         save_nll_history : bool, default=True
             Whether to store NLL at each iteration.
+        n_outer_iter : int, default=20
+            Maximum outer iterations for OracleGroupMultiNeSS. OracleMultiNeSS
+            uses one descent, limited by max_iter.
+        save_convergence_history : bool, default=True
+            Store one scalar RFE per component update for convergence plots,
+            without retaining matrices. False keeps only last_convergence_.
 
         Returns
         -------
@@ -847,7 +1541,8 @@ class BaseOracleMultiNeSS(BaseMultiNeSSRefined):
                   max_iter=max_iter, tol=tol, patience=patience,
                   verbose=verbose, verbose_interval=verbose_interval,
                   refit=False,
-                  save_latent_history=save_latent_history, save_nll_history=save_nll_history)
+                  save_latent_history=save_latent_history, save_nll_history=save_nll_history,
+                  save_convergence_history=save_convergence_history)
         return self
 
 
@@ -891,8 +1586,7 @@ class OracleMultiNeSS(BaseOracleMultiNeSS):
         self.d_individs = d_individs
 
     def _make_key_2_hyperparams_dict(self):
-        """
-        Initialize the mapping from network-layer key to hyperparameters.
+        """Initialize the mapping from network-layer key to hyperparameters.
         """
         d_shared = int(if_scalar_or_given_length_array(self.d_shared, length=1, name="d_shared")[0])
         d_individs = if_scalar_or_given_length_array(self.d_individs, length=self.n_layers_, name="d_individs")
