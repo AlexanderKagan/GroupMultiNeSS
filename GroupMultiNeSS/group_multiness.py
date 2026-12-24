@@ -286,8 +286,8 @@ class BaseGroupMultiNeSSRefined(BaseGroupMultiNeSS, BaseMultiNeSSRefined):
             Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
             NaN entries are excluded from the likelihood.
         lr : float or None, optional
-            Common step multiplier, divided by each matrix's layer participation count.
-            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+            Common step multiplier for participation-normalized updates.
+            If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli.
         n_outer_iter : int, optional
             Number of outer iterations to allocate or run; each contains group
             descents followed by one shared update in GroupMultiNeSS.
@@ -401,8 +401,8 @@ class GroupMultiNeSS(BaseGroupMultiNeSSRefined, BaseRefitting):
         idx : int
             Index of the fitted parameter matrix.
         lr : float or None, optional
-            Common step multiplier, divided by each matrix's layer participation count.
-            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+            Common step multiplier for participation-normalized updates.
+            If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli.
         key : int
             Optimization key: 0 for S, or 1..K for a group descent.
 
@@ -466,12 +466,7 @@ class GroupMultiNeSS(BaseGroupMultiNeSSRefined, BaseRefitting):
             save_latent_history=False, save_nll_history=True, save_convergence_history=True):
         """Fit Algorithm 1, then jointly refit every nonzero parameter matrix.
 
-        max_iter limits each group descent; n_outer_iter defaults to 20 outer iterations.
-        tol and patience control consecutive small RFE changes in Q_k and S.
-        lr is a common scalar scale, divided once by each matrix's layer
-        participation count. Defaults are 1 for Gaussian/Poisson and 3 for Bernoulli.
-        All distributions use fixed steps without backtracking.
-        Each fit initializes all parameter matrices from the supplied data.
+
 
         Parameters
         ----------
@@ -479,8 +474,8 @@ class GroupMultiNeSS(BaseGroupMultiNeSSRefined, BaseRefitting):
             Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
             NaN entries are excluded from the likelihood.
         lr : float or None, optional
-            Common step multiplier, divided by each matrix's layer participation count.
-            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+            Common step multiplier for participation-normalized updates.
+            If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli.
         max_iter : int, default=100
             Maximum number of iterations per component descent.
         tol : float, default=1e-3

@@ -366,8 +366,8 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
         idx : int
             Index of the fitted parameter matrix.
         lr : float or None, optional
-            Common step multiplier, divided by each matrix's layer participation count.
-            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+            Common step multiplier for participation-normalized updates.
+            If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli.
         key : int
             Optimization key: 0 for S, or 1..K for a group descent.
 
@@ -384,8 +384,8 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
         Parameters
         ----------
         lr : float or None, optional
-            Common step multiplier, divided by each matrix's layer participation count.
-            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+            Common step multiplier for participation-normalized updates.
+            If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli.
 
         Returns
         -------
@@ -403,13 +403,17 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
     def _update_matrix(self, idx, lr, sample_grads, key):
         """Apply a participation-normalized gradient and proximal matrix update.
 
+        Each component update scales ``lr`` by its normalizing constant:
+        ``1 / M`` for the shared component ``S``, ``1 / m_k`` for a group
+        component ``Q_k``, and ``1`` for an individual component ``R_{k\\ell}``.
+
         Parameters
         ----------
         idx : int
             Index of the fitted parameter matrix.
         lr : float or None, optional
-            Common step multiplier, divided by each matrix's layer participation count.
-            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+            Common step multiplier for participation-normalized updates.
+            If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli.
         sample_grads : np.ndarray
             Per-layer likelihood gradients with the same shape as the input tensor.
         key : int
@@ -467,8 +471,8 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
             Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
             NaN entries are excluded from the likelihood.
         lr : float or None, optional
-            Common step multiplier, divided by each matrix's layer participation count.
-            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+            Common step multiplier for participation-normalized updates.
+            If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli.
         iteration : int
             Zero-based iteration within the current component descent.
         outer_iter : int, optional
@@ -527,8 +531,8 @@ class BaseMultiNeSSRefined(BaseMultiNeSS, BaseRefitting):
             Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
             NaN entries are excluded from the likelihood.
         lr : float or None, optional
-            Common step multiplier, divided by each matrix's layer participation count.
-            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+            Common step multiplier for participation-normalized updates.
+            If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli.
         max_iter : int, default=100
             Maximum number of iterations per component descent.
         tol : float, default=1e-3
@@ -1298,8 +1302,8 @@ class MultiNeSS(BaseMultiNeSSRefined, BaseRefitting):
         idx : int
             Index of the fitted parameter matrix.
         lr : float or None, optional
-            Common step multiplier, divided by each matrix's layer participation count.
-            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+            Common step multiplier for participation-normalized updates.
+            If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli.
         key : int
             Optimization key: 0 for S, or 1..K for a group descent.
 
@@ -1333,9 +1337,11 @@ class MultiNeSS(BaseMultiNeSSRefined, BaseRefitting):
             save_convergence_history=True):
         """Fit R then S until S's successive RFE stays below tol for patience steps.
 
-        lr scales the participation-normalized steps: 1 for Gaussian/Poisson
-        and 3 for Bernoulli. Steps are fixed, without backtracking. All matrices
-        are jointly refitted at the end.
+        lr is a common step multiplier for participation-normalized updates.
+        If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli. Steps are
+        fixed, without backtracking. All matrices are jointly refitted at the end.
+        Each component update scales lr by its normalizing constant: 1/M for S,
+        1/m_k for Q_k, and 1 for R_{k\\ell}.
 
         Parameters
         ----------
@@ -1343,8 +1349,8 @@ class MultiNeSS(BaseMultiNeSSRefined, BaseRefitting):
             Observed adjacency tensor with shape (n_layers, n_nodes, n_nodes);
             NaN entries are excluded from the likelihood.
         lr : float or None, optional
-            Common step multiplier, divided by each matrix's layer participation count.
-            None uses 1 for Gaussian/Poisson and 3 for Bernoulli.
+            Common step multiplier for participation-normalized updates.
+            If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli.
         max_iter : int, default=100
             Maximum number of iterations per component descent.
         tol : float, default=1e-3
@@ -1472,7 +1478,7 @@ class BaseOracleMultiNeSS(BaseMultiNeSSRefined):
         """
         pass
 
-    def _compute_projected_map(self, idx: int, lr, key: int):
+    def _compute_projected_map(self, idx: int, lr: Optional[float], key: int):
         """
         Generate a projected update function (hard-thresholding) for a parameter.
 
@@ -1480,8 +1486,9 @@ class BaseOracleMultiNeSS(BaseMultiNeSSRefined):
         ----------
         idx : int
             Index of the parameter matrix.
-        lr : float
-            Learning rate.
+        lr : float or None, optional
+            Common step multiplier for participation-normalized updates.
+            If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli.
         key : int
             Network-layer key.
 
@@ -1494,7 +1501,7 @@ class BaseOracleMultiNeSS(BaseMultiNeSSRefined):
         return partial(hard_thresholding_operator, max_rank=rank)
 
     def fit(self, As: Union[List[np.ndarray], np.ndarray],
-            lr: float = 1.,
+            lr: Optional[float] = None,
             max_iter: int = 100, tol=1e-3, patience=1,
             verbose=True, verbose_interval=1,
             save_latent_history=False, save_nll_history=True, n_outer_iter=20,
@@ -1506,8 +1513,9 @@ class BaseOracleMultiNeSS(BaseMultiNeSSRefined):
         ----------
         As : list of np.ndarray
             Observed adjacency matrices.
-        lr : float, default=1.
-            Learning rate for optimization.
+        lr : float or None, optional
+            Common step multiplier for participation-normalized updates.
+            If None, it uses 1 for Gaussian/Poisson and 3 for Bernoulli.
         max_iter : int, default=100
             Maximum number of iterations.
         tol : float, default=1e-3
